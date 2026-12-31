@@ -1,212 +1,182 @@
 // ──────────────────────────────────────────────────
-// Enhanced Audio Narration Engine
-// Natural, teacher-like speech for young learners
+// Enhanced Audio Narration Engine (Zero-Overlap)
+// Strictly uses pre-generated static MP3s from audioMap.js
+// with clean browser speechSynthesis fallback.
+// NO API keys or external TTS calls in frontend code.
 // ──────────────────────────────────────────────────
-
 
 import audioMap from './audioMap.js';
 
-let currentQueue = null;   // active narration queue id
-let currentAudio = null;   // Active HTMLAudioElement for ElevenLabs
-let playId = 0;            // Counter to prevent delayed playback
-const elevenLabsCache = new Map(); // Cache generated audio URLs
+let currentQueue = null;
+let currentAudio = null;
+let playId = 0;
+let activePauseCancel = null;
+let soundEffectsEnabled = true;
 
-// New voice ID specified by user (Alice - Clear, Engaging Educator)
-const ELEVENLABS_VOICE_ID = 'Xb7hH8MSUJpSbSDYk0k2';
-
-// ─── Speech Types (vary pitch/rate for natural delivery) ──
-// Optimized for young learners (6-8 years old)
 const SPEECH_STYLES = {
   statement: { rate: 0.85, pitch: 1.18, volume: 0.95 },
-  question: { rate: 0.78, pitch: 1.32, volume: 0.98 },
-  encouragement: { rate: 0.90, pitch: 1.35, volume: 1.0 },
-  emphasis: { rate: 0.72, pitch: 1.25, volume: 0.98 },
-  thinking: { rate: 0.80, pitch: 1.15, volume: 0.92 },
-  celebration: { rate: 0.98, pitch: 1.42, volume: 1.0 },
-  instruction: { rate: 0.82, pitch: 1.20, volume: 0.95 },
+  question: { rate: 0.78, pitch: 1.28, volume: 0.98 },
+  encouragement: { rate: 0.90, pitch: 1.32, volume: 1.0 },
+  emphasis: { rate: 0.74, pitch: 1.22, volume: 0.98 },
+  thinking: { rate: 0.80, pitch: 1.14, volume: 0.92 },
+  celebration: { rate: 0.96, pitch: 1.38, volume: 1.0 },
+  instruction: { rate: 0.84, pitch: 1.18, volume: 0.95 },
 };
 
-const getElevenLabsSettings = (speechStyle) => {
-  switch (speechStyle) {
-    case 'celebration':
-      return { stability: 0.12, similarity_boost: 0.45, style: 0.75, use_speaker_boost: true };
-    case 'encouragement':
-      return { stability: 0.16, similarity_boost: 0.50, style: 0.65, use_speaker_boost: true };
-    case 'question':
-      return { stability: 0.20, similarity_boost: 0.55, style: 0.55, use_speaker_boost: true };
-    case 'emphasis':
-      return { stability: 0.16, similarity_boost: 0.50, style: 0.60, use_speaker_boost: true };
-    case 'thinking':
-      return { stability: 0.24, similarity_boost: 0.60, style: 0.35, use_speaker_boost: true };
-    default:
-      return { stability: 0.20, similarity_boost: 0.55, style: 0.50, use_speaker_boost: true };
-  }
-};
-
-export async function getAudioUrl(text, style) {
-  // 1. Check static audio map first
-  if (audioMap && audioMap[text]) {
-    return audioMap[text];
-  }
-
-  const cacheKey = `${text}_${style}`;
-  if (elevenLabsCache.has(cacheKey)) {
-    return elevenLabsCache.get(cacheKey);
-  }
-
-  const fetchPromise = (async () => {
-    const localApiKey = import.meta.env.VITE_ELEVENLABS_API_KEY;
-    const voiceSettings = getElevenLabsSettings(style);
-
-    let response = await fetch(`/api/elevenlabs`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text, voiceId: ELEVENLABS_VOICE_ID, voiceSettings })
-    });
-
-    const isHtmlFallback = (response.headers.get('content-type') || '').includes('text/html');
-
-    if ((!response.ok || isHtmlFallback) && localApiKey) {
-      response = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${ELEVENLABS_VOICE_ID}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'xi-api-key': localApiKey },
-        body: JSON.stringify({ text, model_id: 'eleven_multilingual_v2', voice_settings: voiceSettings })
-      });
-    }
-
-    if (!response.ok || isHtmlFallback) {
-      throw new Error("Failed to fetch audio from server/direct fallback.");
-    }
-
-    const blob = await response.blob();
-    return URL.createObjectURL(blob);
-  })();
-
-  elevenLabsCache.set(cacheKey, fetchPromise);
-  fetchPromise.catch(() => elevenLabsCache.delete(cacheKey));
-  return fetchPromise;
+export function cleanForSpeech(text) {
+  if (!text) return '';
+  return text
+    .replace(/[\p{Emoji_Presentation}\p{Extended_Pictographic}]/gu, '')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
-// ─── Core: speak a single text ──────────────────
+export function setSoundEffectsEnabled(enabled) {
+  soundEffectsEnabled = Boolean(enabled);
+}
+
+function lookupStaticAudio(text) {
+  if (!audioMap || !text) return null;
+  if (audioMap[text]) return audioMap[text];
+  const cleaned = cleanForSpeech(text);
+  if (cleaned && audioMap[cleaned]) return audioMap[cleaned];
+  return null;
+}
+
+function stopActiveMedia() {
+  if (currentAudio) {
+    try {
+      currentAudio.onended = null;
+      currentAudio.onerror = null;
+      currentAudio.pause();
+      currentAudio.currentTime = 0;
+    } catch { /* ignore */ }
+    currentAudio = null;
+  }
+  if (activePauseCancel) {
+    const cancelPause = activePauseCancel;
+    activePauseCancel = null;
+    cancelPause();
+  }
+  try {
+    window.speechSynthesis?.cancel();
+  } catch { /* ignore */ }
+}
+
+export async function getAudioUrl(text) {
+  const staticUrl = lookupStaticAudio(text);
+  if (staticUrl) return staticUrl;
+  throw new Error('No pre-generated audio available.');
+}
+
 export function speak(text, enabled = true, style = 'statement') {
   return new Promise((resolve) => {
-    if (!enabled || !text) {
+    const spoken = cleanForSpeech(text);
+    if (!enabled || !spoken) {
       resolve();
       return;
     }
 
     playId++;
-    const currentPlayId = playId;
-    window.speechSynthesis?.cancel(); // Cancel any fallback speech
+    const myPlayId = playId;
+    stopActiveMedia();
 
     (async () => {
       try {
-        const audioUrl = await getAudioUrl(text, style);
-
-        if (currentPlayId !== playId) {
+        const audioUrl = await getAudioUrl(text);
+        if (myPlayId !== playId) {
           resolve();
           return;
         }
 
-        if (currentAudio) {
-          currentAudio.pause();
-          currentAudio.currentTime = 0;
-        }
+        const audio = new Audio(audioUrl);
+        currentAudio = audio;
 
-        currentAudio = new Audio(audioUrl);
-        currentAudio.onended = () => {
+        const finish = () => {
+          if (currentAudio === audio) currentAudio = null;
+          audio.onended = null;
+          audio.onerror = null;
           resolve();
         };
-        currentAudio.onerror = () => {
-          fallbackSpeech(text, style, resolve);
+
+        audio.onended = finish;
+        audio.onerror = () => {
+          if (myPlayId !== playId) {
+            finish();
+            return;
+          }
+          if (currentAudio === audio) currentAudio = null;
+          fallbackSpeech(spoken, style, myPlayId, resolve);
         };
 
-        await currentAudio.play();
+        await audio.play();
       } catch {
-        fallbackSpeech(text, style, resolve);
+        if (myPlayId !== playId) {
+          resolve();
+          return;
+        }
+        fallbackSpeech(spoken, style, myPlayId, resolve);
       }
     })();
   });
 }
 
-function fallbackSpeech(text, style, resolve) {
-  if (!window.speechSynthesis) {
+function fallbackSpeech(text, style, myPlayId, resolve) {
+  if (myPlayId !== playId || !window.speechSynthesis) {
     resolve();
     return;
   }
   try {
+    window.speechSynthesis.cancel();
     const utterance = new SpeechSynthesisUtterance(text);
     const styleObj = SPEECH_STYLES[style] || SPEECH_STYLES.statement;
     utterance.rate = styleObj.rate;
     utterance.pitch = styleObj.pitch;
     utterance.volume = styleObj.volume;
-    utterance.onend = () => { resolve(); };
-    utterance.onerror = () => { resolve(); };
+    utterance.onend = () => resolve();
+    utterance.onerror = () => resolve();
     window.speechSynthesis.speak(utterance);
   } catch {
     resolve();
   }
 }
 
-
-
-// ─── Narration Segment Types ────────────────────
-// Each segment is an object: { text, style, pause }
-//   text:  string to speak
-//   style: one of SPEECH_STYLES keys
-//   pause: ms to wait AFTER this segment (thinking pause, etc.)
-
-/**
- * Build a narration segment.
- * @param {string} text - What to say
- * @param {string} style - Speech style key
- * @param {number} pause - Pause in ms after speaking (default 400)
- */
-export function seg(text, style = 'statement', pause = 400) {
+export function seg(text, style = 'statement', pause = 180) {
   return { text, style, pause };
 }
 
-// Shorthand helpers for common segment types (reduced pauses for faster flow)
-export const say = (text, pause = 0) => seg(text, 'statement', pause);
-export const ask = (text, pause = 0) => seg(text, 'question', pause);
-export const cheer = (text, pause = 0) => seg(text, 'encouragement', pause);
-export const emphasize = (text, pause = 0) => seg(text, 'emphasis', pause);
-export const think = (text, pause = 0) => seg(text, 'thinking', pause);
-export const celebrate = (text, pause = 0) => seg(text, 'celebration', pause);
-export const instruct = (text, pause = 0) => seg(text, 'instruction', pause);
-export const pause = (ms = 0) => seg('', 'statement', ms); // silent pause
+export const say = (text, pause = 160) => seg(text, 'statement', pause);
+export const ask = (text, pause = 160) => seg(text, 'question', pause);
+export const cheer = (text, pause = 160) => seg(text, 'encouragement', pause);
+export const emphasize = (text, pause = 160) => seg(text, 'emphasis', pause);
+export const think = (text, pause = 160) => seg(text, 'thinking', pause);
+export const celebrate = (text, pause = 180) => seg(text, 'celebration', pause);
+export const instruct = (text, pause = 160) => seg(text, 'instruction', pause);
+export const pause = (ms = 200) => seg('', 'statement', ms);
 
-/**
- * Preload all audio for a sequence of segments so there is zero latency when playing.
- */
 export function preloadNarration(segments) {
   if (!segments) return;
-  segments.forEach(seg => {
-    if (seg.text && seg.text.trim()) {
-      getAudioUrl(seg.text, seg.style).catch(() => { });
+  segments.forEach((s) => {
+    if (s?.text && cleanForSpeech(s.text)) {
+      getAudioUrl(s.text).catch(() => {});
     }
   });
 }
 
-// ─── Narrate: play a sequence of segments ───────
-/**
- * Speak a sequence of narration segments with natural pauses.
- * Returns a cancel function. Calling it stops the narration mid-way.
- *
- * @param {Array} segments - Array of segment objects from seg()/say()/ask()/etc.
- * @param {boolean} enabled - Whether audio is enabled
- * @returns {{ cancel: Function, promise: Promise }}
- */
 export function narrate(segments, enabled = true) {
+  stopNarration();
+
   const queueId = Symbol('narration');
   currentQueue = queueId;
   let cancelled = false;
 
   const cancel = () => {
+    if (cancelled) return;
     cancelled = true;
     if (currentQueue === queueId) {
-      window.speechSynthesis?.cancel();
       currentQueue = null;
+      playId++;
+      stopActiveMedia();
     }
   };
 
@@ -217,58 +187,69 @@ export function narrate(segments, enabled = true) {
       const segment = segments[i];
       if (cancelled || currentQueue !== queueId) return;
 
-      // PRELOAD the next segment in the background to eliminate loading latency!
       if (i + 1 < segments.length) {
         const nextSeg = segments[i + 1];
-        if (nextSeg.text && nextSeg.text.trim()) {
-          // Fire and forget preload (the promise is cached)
-          getAudioUrl(nextSeg.text, nextSeg.style).catch(console.error);
+        if (nextSeg?.text && cleanForSpeech(nextSeg.text)) {
+          getAudioUrl(nextSeg.text).catch(() => {});
         }
       }
 
-      // Speak the text (skip if empty — used for silent pauses)
-      if (segment.text && segment.text.trim()) {
+      if (segment.text && cleanForSpeech(segment.text)) {
         await speak(segment.text, true, segment.style);
       }
 
-      // Wait the pause duration
-      if (segment.pause > 0 && !cancelled && currentQueue === queueId) {
-        await new Promise(r => setTimeout(r, segment.pause));
+      if (cancelled || currentQueue !== queueId) return;
+
+      if (segment.pause > 0) {
+        await new Promise((r) => {
+          const timer = setTimeout(() => {
+            if (activePauseCancel === done) activePauseCancel = null;
+            r();
+          }, segment.pause);
+          const done = () => {
+            clearTimeout(timer);
+            r();
+          };
+          activePauseCancel = done;
+        });
       }
+    }
+
+    if (currentQueue === queueId) {
+      currentQueue = null;
     }
   })();
 
   return { cancel, promise };
 }
 
-
-// ─── Stop all narration ─────────────────────────
 export function stopNarration() {
-  playId++; // Invalidate any pending ElevenLabs fetches
+  playId++;
   currentQueue = null;
-  window.speechSynthesis?.cancel();
-  if (currentAudio) {
-    currentAudio.pause();
-    currentAudio.currentTime = 0;
-    currentAudio = null;
-  }
+  stopActiveMedia();
 }
 
-
-// ─── Simple tone generation using AudioContext ──
 let audioCtx = null;
 function getCtx() {
-  if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  if (!audioCtx) {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (AudioCtx) audioCtx = new AudioCtx();
+  }
+  if (audioCtx?.state === 'suspended') {
+    audioCtx.resume().catch(() => {});
+  }
   return audioCtx;
 }
 
 export function playTone(frequency, duration = 200) {
+  if (!soundEffectsEnabled) return;
   try {
     const ctx = getCtx();
+    if (!ctx) return;
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
     osc.frequency.value = frequency;
-    gain.gain.setValueAtTime(0.3, ctx.currentTime);
+    gain.gain.setValueAtTime(0.18, ctx.currentTime);
     gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + duration / 1000);
     osc.connect(gain);
     gain.connect(ctx.destination);
@@ -278,10 +259,19 @@ export function playTone(frequency, duration = 200) {
 }
 
 export const sounds = {
-  correct: () => { playTone(523, 150); setTimeout(() => playTone(659, 150), 150); setTimeout(() => playTone(784, 200), 300); },
-  wrong: () => { playTone(220, 300); },
-  badge: () => { [523, 659, 784, 1047].forEach((f, i) => setTimeout(() => playTone(f, 200), i * 150)); },
-  click: () => playTone(440, 80),
-  streak: () => { playTone(880, 100); setTimeout(() => playTone(1100, 150), 100); },
-  frogHop: () => playTone(660, 100),
+  correct: () => {
+    playTone(523, 140);
+    setTimeout(() => playTone(659, 140), 130);
+    setTimeout(() => playTone(784, 180), 260);
+  },
+  wrong: () => playTone(220, 260),
+  badge: () => {
+    [523, 659, 784, 1047].forEach((f, i) => setTimeout(() => playTone(f, 180), i * 130));
+  },
+  click: () => playTone(440, 70),
+  streak: () => {
+    playTone(880, 100);
+    setTimeout(() => playTone(1100, 140), 100);
+  },
+  frogHop: () => playTone(660, 90),
 };
