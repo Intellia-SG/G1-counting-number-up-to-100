@@ -39,7 +39,7 @@ The application utilizes a hybrid audio pipeline:
 This script automates the creation of static audio files for all predefined narration.
 - Reads an array of `phrases` containing the exact `text` and intended `style`.
 - Applies per-style ElevenLabs voice settings (`stability`, `similarity_boost`, `style`, `use_speaker_boost`).
-- Hits the direct ElevenLabs text-to-speech API using the `.env.local` variable `VITE_ELEVENLABS_API_KEY`.
+- Hits the direct ElevenLabs text-to-speech API using the `.env.local` variable `ELEVENLABS_API_KEY` (no `VITE_` prefix — offline script only, never exposed to frontend bundles).
 - Saves the resulting `.mp3` files into `public/assets/audio/` with descriptive slugified filenames.
 - Automatically generates and writes `src/utils/audioMap.js`.
 - Rate-limits at 500ms between API calls.
